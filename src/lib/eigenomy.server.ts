@@ -1,3 +1,4 @@
+import { createHmac, timingSafeEqual } from "node:crypto";
 import { getSql, dbSource } from "@/lib/db";
 import { getSessionUser } from "@/lib/auth/verify.server";
 import { assertSameSiteRequest } from "@/lib/auth/isolation.server";
@@ -6,13 +7,14 @@ import { survey } from "@/lib/number-geometry";
 type Operation = "survey" | "twins";
 type Order = {
   id: string; user_id: string; operation: Operation; argument: number;
-  currency: string; amount_minor: number; creator_bps: number;
+  currency: string; amount_minor: number; creator_bps: number; creator_account: string;
   stripe_session_id: string | null; stripe_intent_id: string | null;
   result: Record<string, unknown> | null; captured_at: unknown; cancelled_at: unknown;
 };
 type Intent = {
   id: string; status: string; currency: string; amount: number;
   amount_capturable: number; amount_received: number; metadata: Record<string,string>;
+  application_fee_amount?: number|null; transfer_data?: {destination?:string}|null;
 };
 type Session = {
   id: string; status: string; url: string | null; currency: string;
@@ -35,7 +37,9 @@ function config(){
   let origin:string|null=null;
   try{const u=new URL(process.env.EIGENOMY_PUBLIC_ORIGIN||"");if(u.protocol==="https:"&&!u.username&&!u.password)origin=u.origin;}catch{}
   const bps=intEnv("EIGENOMY_CREATOR_BPS",1000,10000);
-  return {ready:Boolean(secret&&origin&&bps!==null&&dbSource==="neon"),secret,origin,bps,
+  const creatorAccount=process.env.EIGENOMY_CREATOR_ACCOUNT?.trim();
+  const webhookSecret=process.env.STRIPE_WEBHOOK_SECRET?.trim();
+  return {ready:Boolean(secret&&/^(sk|rk)_live_/.test(secret)&&origin&&bps!==null&&creatorAccount&&/^acct_[A-Za-z0-9]+$/.test(creatorAccount)&&webhookSecret&&dbSource==="neon"),secret,origin,bps,creatorAccount,webhookSecret,
     survey:intEnv("EIGENOMY_SURVEY_CENTS",50,100000000),
     twins:intEnv("EIGENOMY_TWINS_CENTS",50,100000000),
     engine:process.env.GEOPRIME_ORIGIN?.trim(),engineKey:process.env.GEOPRIME_SERVICE_KEY?.trim()};
@@ -89,24 +93,29 @@ function checkedIntent(s:Session,o:Order):Intent|null{
     throw new Failure(409,"Checkout identity or amount differs from order");
   if(!s.payment_intent||typeof s.payment_intent==="string")return null;
   const pi=s.payment_intent;
-  if(pi.currency!==o.currency||pi.amount!==o.amount_minor||pi.metadata?.order_id!==o.id)
+  const researchFee=o.amount_minor-Math.ceil(o.amount_minor*o.creator_bps/10000);
+  if(pi.currency!==o.currency||pi.amount!==o.amount_minor||pi.metadata?.order_id!==o.id||
+    (pi.application_fee_amount??0)!==researchFee||pi.transfer_data?.destination!==o.creator_account)
     throw new Failure(409,"Authorization differs from order");
   return pi;
 }
 async function checkout(id:string,userId:string,input:Record<string,unknown>){
   const {op,n}=validate(input),c=config();
-  if(!c.ready||!c.origin||c.bps===null||c[op]===null)throw new Failure(503,"Operation unavailable");
+  if(!c.ready||!c.origin||!c.creatorAccount||c.bps===null||c[op]===null)throw new Failure(503,"Operation unavailable");
   if(op==="twins"&&!(await engine("/api/health")).ok)throw new Failure(503,"Native engine unavailable");
   const sql=await getSql();
-  await sql.query("insert into eigenomy_orders(id,user_id,operation,argument,amount_minor,creator_bps) values($1,$2,$3,$4,$5,$6) on conflict(id) do nothing",[id,userId,op,n,c[op],c.bps]);
+  await sql.query("insert into eigenomy_orders(id,user_id,operation,argument,amount_minor,creator_bps,creator_account) values($1,$2,$3,$4,$5,$6,$7) on conflict(id) do nothing",[id,userId,op,n,c[op],c.bps,c.creatorAccount]);
   const o=await orderFor(id,userId);
   if(o.operation!==op||o.argument!==n)throw new Failure(409,"Order already denotes another operation");
   if(o.stripe_session_id){
     const s=await sessionFor(o);return json({order:id,state:s.status,url:s.status==="open"?s.url:null});
   }
+  const researchFee=o.amount_minor-Math.ceil(o.amount_minor*o.creator_bps/10000);
   const s=await stripe<Session>("checkout/sessions",{
     mode:"payment","payment_method_types[0]":"card","payment_intent_data[capture_method]":"manual",
     "payment_intent_data[metadata][order_id]":id,
+    "payment_intent_data[transfer_data][destination]":o.creator_account,
+    ...(researchFee>0?{"payment_intent_data[application_fee_amount]":String(researchFee)}:{}),
     "line_items[0][price_data][currency]":o.currency,
     "line_items[0][price_data][unit_amount]":String(o.amount_minor),
     "line_items[0][price_data][product_data][name]":op==="survey"?"Fifth Intersection rail export":"GeoPrime research pair",
@@ -186,10 +195,51 @@ async function resolve(id:string,userId:string){
   if(!o.captured_at)throw new Failure(409,"Capture receipt could not be recorded");
   return finished(o);
 }
+function safeEqual(a:string,b:string){
+  const aa=Buffer.from(a),bb=Buffer.from(b);return aa.length===bb.length&&timingSafeEqual(aa,bb);
+}
+async function byId(id:string){
+  if(!uuid.test(id))throw new Failure(400,"Invalid order");
+  const sql=await getSql();
+  const rows=await sql.query<Order>("select * from eigenomy_orders where id=$1",[id]);
+  if(!rows[0])throw new Failure(404,"Order missing");
+  return rows[0];
+}
+async function stripeEvent(request:Request,signature:string){
+  const c=config();if(!c.webhookSecret)throw new Failure(503,"Webhook unavailable");
+  const raw=await request.text();if(raw.length>262144)throw new Failure(413,"Event too large");
+  const parts=signature.split(",");const t=parts.find(x=>x.startsWith("t="))?.slice(2);
+  if(!t||!/^\d+$/.test(t)||Math.abs(Date.now()/1000-Number(t))>300)throw new Failure(401,"Expired event signature");
+  const digest=createHmac("sha256",c.webhookSecret).update(t+"."+raw).digest("hex");
+  if(!parts.filter(x=>x.startsWith("v1=")).some(x=>safeEqual(x.slice(3),digest)))throw new Failure(401,"Invalid event signature");
+  const event=JSON.parse(raw) as {type:string;livemode:boolean;data:{object:{id:string;client_reference_id?:string}}};
+  if(!event.livemode||event.type!=="checkout.session.completed")return json({received:true});
+  const id=event.data.object.client_reference_id;if(!id||!uuid.test(id))return json({received:true});
+  const o=await byId(id);
+  if(o.stripe_session_id!==event.data.object.id)throw new Failure(409,"Checkout event differs from order");
+  const result=await resolve(id,o.user_id);
+  // Stripe redelivery preserves recovery if a native job outlives this invocation.
+  if(result.status===202)return json({received:true,state:"computing"},503);
+  return result.ok?json({received:true}):result;
+}
+async function engineEvent(request:Request){
+  const c=config();if(!c.engineKey||c.engineKey.length<32||
+    !safeEqual(request.headers.get("authorization")||"","Bearer "+c.engineKey))
+    throw new Failure(401,"Invalid engine identity");
+  const body=await request.text();if(body.length>1024)throw new Failure(413,"Event too large");
+  const event=JSON.parse(body) as {order?:string};
+  if(typeof event.order!=="string")throw new Failure(400,"Invalid order");
+  const o=await byId(event.order);if(o.operation!=="twins")throw new Failure(409,"Engine order mismatch");
+  const result=await resolve(o.id,o.user_id);
+  return result.status===202?json({received:true,state:"computing"},503):result.ok?json({received:true}):result;
+}
 export async function post(request:Request){
   try{
-    assertSameSiteRequest();
     if(dbSource!=="neon")throw new Failure(503,"Durable commerce database unavailable");
+    const signature=request.headers.get("stripe-signature");
+    if(signature)return await stripeEvent(request,signature);
+    if(request.headers.get("x-eigenomy-engine")==="1")return await engineEvent(request);
+    assertSameSiteRequest();
     const user=await getSessionUser();if(!user)throw new Failure(401,"Sign in to use the paid API");
     if(!request.headers.get("content-type")?.startsWith("application/json"))throw new Failure(415,"JSON required");
     if(Number(request.headers.get("content-length")||0)>4096)throw new Failure(413,"Input too large");
