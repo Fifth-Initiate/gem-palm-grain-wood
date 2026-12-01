@@ -3,6 +3,7 @@ import { ChevronLeft, ChevronRight, Pause, Play } from "lucide-react";
 import { PhaseFigure } from "@/components/phase-figure";
 import { Spectrograph } from "@/components/spectrograph";
 import { CrystalRing } from "@/components/crystal-ring";
+import { EigenomyPanel } from "@/components/eigenomy-panel";
 import {
   COMMA_CENTS,
   RAIL_LIMIT,
@@ -307,6 +308,7 @@ export function Instrument() {
       </section>
 
       <CrystalRing />
+      <EigenomyPanel />
 
       <section className="mt-8 grid gap-6 sm:grid-cols-2">
         <Reading title="Rails">
