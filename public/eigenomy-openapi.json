@@ -1,0 +1,112 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Fifth Intersection computation API",
+    "version": "1.0.0",
+    "description": "The browser and machine interface share the same computation, authorization and fulfillment path. No capture before a stored result."
+  },
+  "paths": {
+    "/api/eigenomy": {
+      "get": {
+        "operationId": "quote",
+        "summary": "Available operations and current prices in USD minor units",
+        "responses": {
+          "200": {
+            "description": "Availability and prices"
+          }
+        }
+      },
+      "post": {
+        "operationId": "eigenomy",
+        "security": [
+          {
+            "sessionBearer": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "type": "object",
+                    "required": [
+                      "action",
+                      "order",
+                      "operation",
+                      "argument"
+                    ],
+                    "properties": {
+                      "action": {
+                        "const": "checkout"
+                      },
+                      "order": {
+                        "type": "string",
+                        "format": "uuid"
+                      },
+                      "operation": {
+                        "enum": [
+                          "survey",
+                          "twins"
+                        ]
+                      },
+                      "argument": {
+                        "type": "integer"
+                      }
+                    }
+                  },
+                  {
+                    "type": "object",
+                    "required": [
+                      "action",
+                      "order"
+                    ],
+                    "properties": {
+                      "action": {
+                        "const": "resolve"
+                      },
+                      "order": {
+                        "type": "string",
+                        "format": "uuid"
+                      }
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Checkout URL, authorization status, cancellation or captured deliverable"
+          },
+          "202": {
+            "description": "Computation running; no capture"
+          },
+          "400": {
+            "description": "Invalid operation"
+          },
+          "401": {
+            "description": "Authenticated session required"
+          },
+          "409": {
+            "description": "Order or payment conflict"
+          },
+          "503": {
+            "description": "Service unavailable; existing order is retained"
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "sessionBearer": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "Existing verified application session token. The browser uses the same-origin session."
+      }
+    }
+  }
+}
